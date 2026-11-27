@@ -6,6 +6,8 @@ Build the best original turkey escape game for make.fun bounty `turkey-run-game-
 scheduled cron build with no interactive user. The judge compares two entries at a time from a
 contact sheet of 3–4 screenshots plus a short outline of the source.
 
+The entry repository is `alexbot233/turkey-run-20261128`, created after the competition opened.
+
 ## Judge's ranking criteria (quoted verbatim)
 
 Rank by these criteria, the most important first.
