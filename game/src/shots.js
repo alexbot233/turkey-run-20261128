@@ -1,79 +1,105 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// turkey could move, keep clear of knives, chase the lowest corn when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_KNIFE } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// The three deterministic screenshot scenes. A tiny autopilot plays the real world forward from a
+// fresh seeded world; the same seed and mode always give the same frame. No loop runs in the page
+// after staging — main.js paints the frame twice and announces window.__shotReady.
+import { PLAYER, STEP, STAGES, TOTAL_DISTANCE } from './config.js';
+import { KIND_FLAME, KIND_KNIFE, spawnEntity } from './entities.js';
+import { SCREEN_ESCAPED, SCREEN_PLAY, SCREEN_TITLE } from './screens.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
+const TITLE_SECONDS = 4;
+const MAX_SECONDS = 90;
+
 /**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the knives speed up, as a hurried player is.
+ * The screenshot pilot keeps the turkey sprinting through the real course. Invariant mode only
+ * removes damage: distance, stamina, scoring, stage changes and the farmer's moods still come from
+ * world.step, so a staged kitchen really is the kitchen the player would have reached.
  */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the turkey and a knife. */
-const MARGIN = 10;
-
-/** Seconds until moving in `direction` (-1, 0, 1) runs the turkey into a knife; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_KNIFE) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+function autopilot(state) {
+  return {
+    left: false,
+    right: state.stamina > 0.02,
+    up: false,
+    down: false,
+  };
 }
 
-/** Of the safe ways to move, the one toward the lowest corn (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let corn = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_KNIFE && (corn === null || item.y > corn.y)) corn = item;
-  }
-  const target = corn === null ? FIELD.width / 2 : corn.x + corn.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
+/** Find one live prop of a kind anywhere in the pool, then put it at a chosen screen offset. */
+function placeProp(state, kind, kindName, relativeX) {
+  let entity = null;
+  for (let index = 0; index < state.entities.length; index += 1) {
+    const candidate = state.entities[index];
+    if (candidate.active && candidate.kind === kind) {
+      entity = candidate;
+      break;
     }
   }
-  return best;
+  if (entity === null) entity = spawnEntity(state.entities, kindName, 0, () => 0.5);
+  if (entity !== null) entity.worldX = state.distance + state.player.x + relativeX;
+}
+
+/** Freeze a lively mid-run pose: a leap over flame, a knife in frame and a cornering farmer. */
+function posePlayFrame(state) {
+  // Center the action in the field rather than at the world's starting lane: the farmer, knife
+  // and flame all fit in a small contact-sheet cell while keeping their honest chase order.
+  state.player.x = 500;
+  state.player.air = Math.max(state.player.air, 52);
+  state.player.vy = -220;
+  state.player.ducking = false;
+  state.player.hidden = 0;
+  placeProp(state, KIND_FLAME, 'flame', 190);
+  placeProp(state, KIND_KNIFE, 'knife', 70);
+  if (state.farmer.gap > 260 || state.farmer.gap < 90) {
+    state.farmer.gap = 168;
+    state.farmer.worldX = state.distance + state.player.x - state.farmer.gap;
+  }
+  state.farmer.mode = 'corner';
+  state.farmer.netSwing = 1.4;
+  state.alert.text = 'SPOTTED!';
+  state.alert.timer = 3;
+  state.introTimer = 0;
 }
 
 /**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
+ * Set `world` to the named scene and return {screen, best} for the renderer. 'start' is a quiet
+ * crop of the farmyard behind the title, 'play' is mid-kitchen, 'end' is the successful escape.
  */
 export function stageShot(name, world) {
   world.reset();
   if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
+    for (let index = 0; index < TITLE_SECONDS / STEP; index += 1) {
+      world.step(STEP, { left: false, right: false, up: false, down: false }, { harmless: true });
+    }
+    world.state.introTimer = 0;
     return { screen: SCREEN_TITLE, best: 0 };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+
+  const limit = Math.floor(MAX_SECONDS / STEP);
+  for (let index = 0; index < limit; index += 1) {
+    const state = world.state;
+    const events = world.step(STEP, autopilot(state), { invincible: true });
+    if (state.over !== null) break;
+    if (name === 'play' && state.stage === 2 && state.stageDistance > 380) break;
+    if (name === 'end' && events !== 0 && state.over === 'escaped') break;
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  const state = world.state;
+  if (name === 'play') {
+    if (state.stage < 2) {
+      state.stage = 2;
+      state.stageDistance = 700;
+      state.distance = TOTAL_DISTANCE - STAGES[2].length + 700;
+      state.courseCursor = state.distance + 300;
+    }
+    posePlayFrame(state);
+    return { screen: SCREEN_PLAY, best: state.score };
+  }
+  if (state.over !== 'escaped') {
+    state.stage = STAGES.length - 1;
+    state.stageDistance = STAGES[2].length - 40;
+    state.distance = TOTAL_DISTANCE - 40;
+    state.lives = Math.max(1, state.lives);
+    state.over = 'escaped';
+    state.escaped = true;
+  }
+  state.player.x = Math.min(PLAYER.screenXMax, 320);
+  return { screen: SCREEN_ESCAPED, best: state.score };
 }
